@@ -1,3 +1,19 @@
+// ============================================================
+// Vesper Trade Copier - v2 (2026-12-16)
+// Cambios v2:
+//  1) Si una pata de protección (target/stop) de un follower es rechazada,
+//     queda en Unknown o falla al enviarse, se reintenta UNA vez con la
+//     posición real del follower; si vuelve a fallar se cierra el follower a
+//     mercado (solo su cantidad real) y se marca Faulted. Aviso "[VTC ERROR]"
+//     en el Output y en la ventana del copier.
+//  2) Cuando el follower ejecuta su propio target/stop ya no se cancela y
+//     recrea la protección: se ajusta la cantidad de las patas vivas a la
+//     posición restante, o se recrea solo la pata que falta.
+//  3) Antes de cualquier salida, cierre o re-protección se lee la posición
+//     real del follower (account.Positions). Nunca se sale por más de la
+//     posición real ni en sentido contrario; si ya está flat no se envía nada
+//     y se limpia su estado. En dry run se usan los contadores simulados.
+// ============================================================
 #region Using declarations
 using System;
 using System.Collections.Generic;
@@ -38,6 +54,8 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         private const int GroupWindowMilliseconds = 2000;
         private const string OrderPrefix = "VTC-";
+        // v2: Account.Positions can lag behind the execution callback right after a fill.
+        private const int PositionLagGraceMilliseconds = 3000;
 
         private readonly object sync = new object();
         private readonly List<TradeGroup> tradeGroups = new List<TradeGroup>();
@@ -518,6 +536,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 
             if (state.EntryOrders.Contains(execution.Order))
             {
+                state.LastFillAt = DateTime.Now;
                 state.EntryFilled += quantity;
                 state.OpenQuantity += quantity;
                 Print("[VTC] Follower entry fill account=" + state.Account.Name + " group=" + group.Key + " qty=" + quantity + " price=" + price);
@@ -532,17 +551,33 @@ namespace NinjaTrader.NinjaScript.AddOns
             if (execution.Order == state.TargetOrder || execution.Order == state.StopOrder ||
                 state.SyncExitOrders.Contains(execution.Order))
             {
+                state.LastFillAt = DateTime.Now;
                 state.ExitFilled += quantity;
                 state.OpenQuantity = Math.Max(0, state.OpenQuantity - quantity);
                 Print("[VTC] Follower exit fill account=" + state.Account.Name + " group=" + group.Key + " qty=" + quantity + " open=" + state.OpenQuantity);
 
-                if (execution.Order == state.TargetOrder || execution.Order == state.StopOrder)
-                    CancelProtection(state);
-
+                bool ownProtectionFill = execution.Order == state.TargetOrder || execution.Order == state.StopOrder;
                 state.ReconcileRequested = state.OpenQuantity > DesiredOpenQuantity(group, state);
-                TryReconcile(group, state);
-                if (!state.ReconcileRequested)
-                    RefreshProtection(group, state, true);
+
+                // v2: follower is flat for this group -> remove any leftover protection.
+                if (state.OpenQuantity <= 0)
+                {
+                    state.ReconcileRequested = false;
+                    CancelProtection(state);
+                    return;
+                }
+
+                if (state.ReconcileRequested)
+                {
+                    if (ownProtectionFill)
+                        CancelProtection(state);
+                    TryReconcile(group, state);
+                    return;
+                }
+
+                // v2: no cancel-and-recreate. RefreshProtection(false) resizes the live
+                // legs to the real remaining position and only recreates a missing leg.
+                RefreshProtection(group, state, false);
             }
         }
 
@@ -555,13 +590,17 @@ namespace NinjaTrader.NinjaScript.AddOns
 
             if (order.OrderState == OrderState.Rejected)
             {
-                state.Faulted = true;
-                Print("[VTC ERROR] Follower order rejected account=" + state.Account.Name +
-                      " group=" + group.Key + " name=" + order.Name +
-                      ". Automation for this follower trade is stopped; reconcile it manually.");
-
+                // v2: a rejected protective leg is retried once, then the follower is flattened.
                 if (order == state.TargetOrder || order == state.StopOrder)
-                    CancelProtection(state);
+                {
+                    HandleProtectionFailure(group, state, "Follower protection leg rejected name=" + order.Name);
+                    return;
+                }
+
+                state.Faulted = true;
+                Notify("[VTC ERROR] Follower order rejected account=" + state.Account.Name +
+                       " group=" + group.Key + " name=" + order.Name +
+                       ". Automation for this follower trade is stopped; check its position and reconcile it manually.");
                 return;
             }
 
@@ -573,11 +612,18 @@ namespace NinjaTrader.NinjaScript.AddOns
 
             if (order.OrderState == OrderState.Unknown)
             {
+                // v2: an Unknown protective leg cannot be trusted -> flatten the real position.
+                if (order == state.TargetOrder || order == state.StopOrder)
+                {
+                    EmergencyFlatten(group, state, "Follower protection leg entered Unknown state name=" + order.Name);
+                    return;
+                }
+
+                // Entry / exit order in Unknown: keep the existing protection in place.
                 state.Faulted = true;
-                Print("[VTC ERROR] Follower order entered Unknown state account=" +
-                      state.Account.Name + " group=" + group.Key +
-                      ". Reconcile it manually.");
-                CancelProtection(state);
+                Notify("[VTC ERROR] Follower order entered Unknown state account=" +
+                       state.Account.Name + " group=" + group.Key + " name=" + order.Name +
+                       ". Protection left in place; reconcile it manually.");
                 return;
             }
 
@@ -590,6 +636,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                     RefreshProtection(group, state, false);
             }
             else if (!state.Faulted && !state.ReconcileRequested && state.OpenQuantity > 0 &&
+                     order.OrderState != OrderState.PartFilled &&
                      (order == state.TargetOrder || order == state.StopOrder))
             {
                 ResizeProtection(state);
@@ -607,6 +654,15 @@ namespace NinjaTrader.NinjaScript.AddOns
 
             if (state.Faulted || !state.ReconcileRequested || HasActiveProtection(state) || HasActiveSyncExit(state))
                 return;
+
+            // v2: never exit more than the follower's real position in the real direction.
+            int realOpen = FollowerRealQuantity(group, state);
+            if (realOpen <= 0)
+            {
+                CleanupFlatFollower(group, state);
+                return;
+            }
+            state.OpenQuantity = realOpen;
 
             int excess = state.OpenQuantity - DesiredOpenQuantity(group, state);
             if (excess <= 0)
@@ -662,6 +718,15 @@ namespace NinjaTrader.NinjaScript.AddOns
                 LogDryRunProtection(group, state);
                 return;
             }
+
+            // v2: protect only the follower's real position; if it is flat, send nothing.
+            int realOpen = FollowerRealQuantity(group, state);
+            if (realOpen <= 0)
+            {
+                CleanupFlatFollower(group, state);
+                return;
+            }
+            state.OpenQuantity = realOpen;
 
             bool wantsTarget = IsActiveLeaderOrder(group.Target);
             bool wantsStop = IsActiveLeaderOrder(group.Stop);
@@ -734,8 +799,12 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
             catch (Exception ex)
             {
-                state.Faulted = true;
-                Print("[VTC ERROR] Protection submission failed account=" + state.Account.Name + " group=" + group.Key + ": " + ex.Message);
+                // v2: drop legs that never left the account, then retry once / flatten.
+                if (state.TargetOrder != null && state.TargetOrder.OrderState == OrderState.Initialized)
+                    state.TargetOrder = null;
+                if (state.StopOrder != null && state.StopOrder.OrderState == OrderState.Initialized)
+                    state.StopOrder = null;
+                HandleProtectionFailure(group, state, "Protection submission failed: " + ex.Message);
             }
         }
 
@@ -747,10 +816,15 @@ namespace NinjaTrader.NinjaScript.AddOns
             var changes = new List<Order>();
             foreach (Order order in new[] { state.TargetOrder, state.StopOrder })
             {
-                if (!CanChange(order) || order.Quantity == state.OpenQuantity)
+                if (!CanChange(order))
                     continue;
 
-                order.QuantityChanged = state.OpenQuantity;
+                // v2: a partially filled leg keeps its filled part; size it to filled + real remaining.
+                int desiredTotal = order.Filled + state.OpenQuantity;
+                if (order.Quantity == desiredTotal)
+                    continue;
+
+                order.QuantityChanged = desiredTotal;
                 changes.Add(order);
             }
 
@@ -851,6 +925,146 @@ namespace NinjaTrader.NinjaScript.AddOns
 
             try { state.Account.Cancel(orders); }
             catch (Exception ex) { Print("[VTC ERROR] Protection cancellation failed: " + ex.Message); }
+        }
+
+        // ===================== v2 helpers =====================
+
+        private void Notify(string message)
+        {
+            Print(message);
+            VesperTradeCopierWindow window = copierWindow;
+            if (window != null)
+                window.ShowExternalMessage(message);
+        }
+
+        /// Reads the follower's real position on the group's instrument. Returns the quantity
+        /// only when it is in the group's direction; opposite = true if it is the other way.
+        private int ReadRealPosition(TradeGroup group, FollowerState state, out bool opposite)
+        {
+            opposite = false;
+            if (group == null || group.Entry == null || group.Instrument == null || state == null || state.Account == null)
+                return 0;
+
+            MarketPosition expected = IsLongEntry(group.Entry.OrderAction) ? MarketPosition.Long : MarketPosition.Short;
+            string instrumentName = group.Instrument.FullName;
+
+            lock (state.Account.Positions)
+            {
+                Position position = state.Account.Positions.FirstOrDefault(p =>
+                    p != null && p.Instrument != null && p.Instrument.FullName == instrumentName);
+                if (position == null || position.MarketPosition == MarketPosition.Flat)
+                    return 0;
+                if (position.MarketPosition != expected)
+                {
+                    opposite = true;
+                    return 0;
+                }
+                return position.Quantity;
+            }
+        }
+
+        /// Quantity this group may manage on the follower: min(internal counter, real position).
+        /// Dry run uses the simulated counter. Right after a fill the internal counter is trusted
+        /// for a short grace period because Account.Positions may not be updated yet.
+        private int FollowerRealQuantity(TradeGroup group, FollowerState state)
+        {
+            if (dryRun)
+                return Math.Max(0, state.OpenQuantity);
+
+            bool opposite;
+            int real = ReadRealPosition(group, state, out opposite);
+            if (opposite)
+            {
+                Notify("[VTC ERROR] Follower position is in the OPPOSITE direction account=" + state.Account.Name +
+                       " group=" + group.Key + ". Nothing sent; check it manually.");
+                return 0;
+            }
+
+            if (real <= 0 && state.OpenQuantity > 0 &&
+                (DateTime.Now - state.LastFillAt).TotalMilliseconds <= PositionLagGraceMilliseconds)
+                return state.OpenQuantity;
+
+            return Math.Max(0, Math.Min(state.OpenQuantity, real));
+        }
+
+        private void CleanupFlatFollower(TradeGroup group, FollowerState state)
+        {
+            if (state.OpenQuantity > 0 || HasActiveProtection(state))
+                Print("[VTC] Follower already flat account=" + state.Account.Name + " group=" + group.Key +
+                      ". Nothing sent; cleaning its copier state.");
+            CancelProtection(state);
+            state.OpenQuantity = 0;
+            state.ReconcileRequested = false;
+        }
+
+        private void HandleProtectionFailure(TradeGroup group, FollowerState state, string reason)
+        {
+            if (dryRun)
+                return;
+
+            if (!state.ProtectionRetryUsed)
+            {
+                state.ProtectionRetryUsed = true;
+                Notify("[VTC ERROR] " + reason + " account=" + state.Account.Name + " group=" + group.Key +
+                       ". Retrying protection once with the real position.");
+                // Recreates the missing leg (cancelling a lone survivor first so both go out as a new OCO).
+                RefreshProtection(group, state, false);
+                return;
+            }
+
+            EmergencyFlatten(group, state, reason + " (retry already used)");
+        }
+
+        private void EmergencyFlatten(TradeGroup group, FollowerState state, string reason)
+        {
+            state.Faulted = true;
+            CancelProtection(state);
+
+            if (dryRun)
+            {
+                Print("[VTC DRY RUN] Would flatten follower account=" + state.Account.Name +
+                      " group=" + group.Key + " qty=" + state.OpenQuantity + " reason=" + reason);
+                return;
+            }
+
+            int realOpen = FollowerRealQuantity(group, state);
+            if (realOpen <= 0)
+            {
+                state.OpenQuantity = 0;
+                Notify("[VTC ERROR] " + reason + " account=" + state.Account.Name + " group=" + group.Key +
+                       ". Follower is flat; nothing sent. Follower marked Faulted.");
+                return;
+            }
+
+            try
+            {
+                OrderAction action = IsLongEntry(group.Entry.OrderAction)
+                    ? OrderAction.Sell
+                    : OrderAction.BuyToCover;
+                Order order = state.Account.CreateOrder(
+                    group.Instrument,
+                    action,
+                    OrderType.Market,
+                    OrderEntry.Automated,
+                    TimeInForce.Day,
+                    realOpen,
+                    0,
+                    0,
+                    string.Empty,
+                    MakeOrderName(group, "F"),
+                    Core.Globals.MaxDate,
+                    null);
+
+                state.SyncExitOrders.Add(order);
+                state.Account.Submit(new[] { order });
+                Notify("[VTC ERROR] " + reason + " account=" + state.Account.Name + " group=" + group.Key +
+                       ". Follower FLATTENED at market qty=" + realOpen + " and marked Faulted.");
+            }
+            catch (Exception ex)
+            {
+                Notify("[VTC ERROR] " + reason + " account=" + state.Account.Name + " group=" + group.Key +
+                       ". FLATTEN FAILED (" + ex.Message + "): CLOSE THIS FOLLOWER MANUALLY NOW.");
+            }
         }
 
         private void ClassifyGroup(TradeGroup group)
@@ -1189,6 +1403,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             public int OpenQuantity { get; set; }
             public bool ReconcileRequested { get; set; }
             public bool Faulted { get; set; }
+            public bool ProtectionRetryUsed { get; set; }
+            public DateTime LastFillAt { get; set; } = DateTime.MinValue;
         }
     }
 
@@ -1480,6 +1696,18 @@ namespace NinjaTrader.NinjaScript.AddOns
             bool success = copier.StopCopying(out message);
             ShowMessage(message, success);
             UpdateRunningState();
+        }
+
+        // v2: called from NinjaTrader event threads; marshal to the window's UI thread.
+        internal void ShowExternalMessage(string message)
+        {
+            try
+            {
+                Dispatcher.InvokeAsync(() => ShowMessage(message, false));
+            }
+            catch
+            {
+            }
         }
 
         private void ShowMessage(string message, bool success)
